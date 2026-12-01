@@ -716,7 +716,7 @@ mod tests {
             early(false),
         ] {
             let code = compile(&source);
-            for near in [2.0f32, 15.0] {
+            for near in [2.0f32, 15.0, 128.0] {
                 for distance in [5_000.0f32, 51_720.0, 75_000.37, 90_000.0] {
                     let a = 350_000.0 / (350_000.0 - near);
                     let b = -a * near;
@@ -747,13 +747,16 @@ mod tests {
                     let reversed = run(distance);
                     // the engine's push becomes a line from 16,384 to 0.5 at clip z 80,000 and
                     // nothing nearer than its start; any other addend is carried over, scaled as
-                    // the engine's used to be
+                    // the engine's used to be. Above the engine's near both are the engine's own
+                    let clip_z = distance * a + b;
                     let push = if source == unpushed {
                         0.0
                     } else if source == nudged {
-                        -0.25 * near / 15.0
+                        -0.25 * (near / 15.0).min(1.0)
+                    } else if near > 15.0 {
+                        0.5 * ((clip_z - 70_000.0) * 0.0001).clamp(0.0, 1.0)
                     } else {
-                        let line = 0.5 / (80_000.0 - 16_384.0) * (distance * a + b - 16_384.0);
+                        let line = 0.5 / (80_000.0 - 16_384.0) * (clip_z - 16_384.0);
                         line.max(0.0) * near / 15.0
                     };
                     let expected = f64::from(-b)

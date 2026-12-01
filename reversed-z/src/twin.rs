@@ -419,26 +419,39 @@ struct ClipZ {
 }
 
 const RAMP_START: f32 = 70_000.0;
+const RAMP_SLOPE: f32 = 0.0001;
+const RAMP_HEIGHT: f32 = 0.5;
 
 /// The push that takes the ramp's place starts here, past the loaded cells, and meets the
 /// engine's 0.5 at 80,000: nothing drawn nearer is moved against a pass that draws it unpushed.
 const PUSH_START: f32 = 16_384.0;
 const PUSH_SLOPE: f32 = 0.5 / (80_000.0 - PUSH_START);
 
+fn number(v: f32) -> Vec<u32> {
+    vec![1 | (IMMEDIATE32 << 12), v.to_bits()]
+}
+
 /// The push in place of the engine's ramp, negated into `KEPT.y`: a line from `PUSH_START` and
-/// nothing nearer than that.
-fn even_push(base: u32, slot: u32) -> [(u32, Vec<Vec<u32>>); 4] {
-    let to = || reg(TEMP, base + KEPT, Some(1 << 1), XYZW, false);
+/// nothing nearer than that. Above the engine's near (the map menu's camera has 128) the ramp
+/// itself, which is small there and starts past everything loaded.
+fn even_push(base: u32, slot: u32) -> [(u32, Vec<Vec<u32>>); 11] {
+    let to = |c: u8| reg(TEMP, base + KEPT, Some(1 << c), XYZW, false);
     let from = |c: u8| reg(TEMP, base + KEPT, None, [c; 4], false);
-    let number = |v: f32| vec![1 | (IMMEDIATE32 << 12), v.to_bits()];
     [
-        (ADD, vec![to(), from(0), number(-PUSH_START)]),
-        (MAX, vec![to(), from(1), number(0.0)]),
-        (MUL, vec![to(), from(1), number(-PUSH_SLOPE)]),
+        (ADD, vec![to(1), from(0), number(-PUSH_START)]),
+        (MAX, vec![to(1), from(1), number(0.0)]),
+        (MUL, vec![to(1), from(1), number(-PUSH_SLOPE)]),
+        (ADD, vec![to(2), from(0), number(-RAMP_START)]),
+        (MUL, vec![to(2), from(2), number(RAMP_SLOPE)]),
+        (MAX, vec![to(2), from(2), number(0.0)]),
+        (MIN, vec![to(2), from(2), number(1.0)]),
+        (MUL, vec![to(2), from(2), number(-RAMP_HEIGHT)]),
+        (LT, vec![to(3), number(1.0), cb(slot, 0, 0, false)]),
+        (MOVC, vec![to(1), from(3), from(2), from(1)]),
         // an orthographic view's clip z never reached the engine's ramp
         (
             MOVC,
-            vec![to(), cb(slot, 0, 3, false), vec![2 | (IMMEDIATE32 << 12), 0, 0, 0, 0], from(1)],
+            vec![to(1), cb(slot, 0, 3, false), vec![2 | (IMMEDIATE32 << 12), 0, 0, 0, 0], from(1)],
         ),
     ]
 }
@@ -645,9 +658,11 @@ fn precise(
     let sum = |to: Vec<u32>| (ADD, vec![to, temp(KEPT, 2, false), temp(KEPT, 1, false)]);
     let mut steps = pushed;
     steps.extend([
+        // a push is carried over by near / 15 under a lowered near and never made larger
+        (MIN, vec![kept(2), cb(slot, 0, 0, false), number(1.0)]),
         (
             MUL,
-            vec![kept(1), temp(KEPT, 1, false), cb(slot, 0, 0, false)],
+            vec![kept(1), temp(KEPT, 1, false), temp(KEPT, 2, false)],
         ),
         (
             ADD,

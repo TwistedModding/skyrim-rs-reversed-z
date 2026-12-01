@@ -7,7 +7,7 @@
 //! with A near read as `-CameraViewProj[2][3]` from the frame block the shader reaches through its
 //! resource heap (the projection's own constant, bit for bit), A - 1 as A near / far where that
 //! agrees with the block's own `CameraProj[2][2]` - 1 and as the latter where the far is not this
-//! camera's, and the LOD land's far push carried over scaled by near / 15. Otherwise, plainly, z = w - z. The position is
+//! camera's, and the LOD land's far push carried over scaled by near / 15 (never up). Otherwise, plainly, z = w - z. The position is
 //! the output decorated `BuiltIn Position`, either a variable or a member of a block.
 
 use std::collections::{HashMap, HashSet};
@@ -49,12 +49,14 @@ const BUILTIN: u32 = 11;
 const OFFSET: u32 = 35;
 const POSITION: u32 = 0;
 const MAGIC: u32 = 0x0723_0203;
+const GLSL_FMIN: u32 = 37;
 const GLSL_FCLAMP: u32 = 43;
 /// `FrameBuffer::CameraViewProj` sits at byte 128 of the frame block (`packoffset(c8)`).
 const VIEW_PROJECTION_OFFSET: u32 = 128;
 /// `FrameBuffer::CameraProj` sits at byte 64 (`packoffset(c4)`).
 const PROJECTION_OFFSET: u32 = 64;
-/// The engine's far push: z += 0.5 saturate((z - 70000) / 10000), carried over by near / 15.
+/// The engine's far push: z += 0.5 saturate((z - 70000) / 10000), carried over by near / 15
+/// under a lowered near and as it is above 15.
 const PUSH_START: f32 = 70_000.0;
 const PUSH_SLOPE: f32 = 0.0001;
 const PUSH_HEIGHT: f32 = 0.5;
@@ -534,7 +536,17 @@ pub(crate) fn mirrored(code: &[u32], far: Option<f32>) -> Option<Vec<u32>> {
                                     one,
                                 ]);
                                 let push = out.binary(OP_FMUL, float, clamped, height);
-                                let scale = out.binary(OP_FMUL, float, a_near, inv_near);
+                                let by_near = out.binary(OP_FMUL, float, a_near, inv_near);
+                                let scale = out.id();
+                                out.emit(&[
+                                    opcode(OP_EXT_INST, 7),
+                                    float,
+                                    scale,
+                                    glsl,
+                                    GLSL_FMIN,
+                                    by_near,
+                                    one,
+                                ]);
                                 let carried = out.binary(OP_FMUL, float, push, scale);
                                 out.binary(OP_FSUB, float, base, carried)
                             }
@@ -680,6 +692,7 @@ mod tests {
             && w[3] == (1.0f32 / 350_000.0).to_bits()));
         let twin = mirrored(&module(false, true, true), Some(350_000.0)).unwrap();
         assert!(ops(&twin).contains(&OP_EXT_INST));
+        assert!(twin.windows(5).any(|w| w[0] == opcode(OP_EXT_INST, 7) && w[4] == GLSL_FMIN));
         let plain = mirrored(&module(false, true, true), None).unwrap();
         assert!(!ops(&plain).contains(&OP_FNEGATE));
     }
