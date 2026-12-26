@@ -28,6 +28,13 @@ pedantic = { level = "warn", priority = -1 }
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+incremental = false
+
 [profile.release]
 opt-level = 3
 lto = "fat"
@@ -42,3 +49,6 @@ inherits = "release"
 lto = "off"
 codegen-units = 16
 incremental = true
+
+[profile.verify.package."*"]
+incremental = false
