@@ -88,18 +88,15 @@ const VIEWPORTS: usize = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELIN
 
 macro_rules! hooks {
     ($($name:ident: $ty:ty = $field:ident => $detour:ident,)*) => {
-        $(static $name: Mutex<Option<hook::Hook<$ty>>> = Mutex::new(None);)*
+        $(static $name: Detour<$ty> = Detour::new();)*
 
         /// Creates every hook without enabling one; on a failure the created ones are discarded, which
         /// is safe because nothing runs through them yet.
         fn create_hooks(table: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext_Vtbl) -> Result<(), String> {
             $(
-                match unsafe { hook::Hook::<$ty>::create(table.$field as usize, $detour as $ty) } {
-                    Ok(hook) => *$name.lock().unwrap() = Some(hook),
-                    Err(e) => {
-                        remove();
-                        return Err(format!("{}: {e}", stringify!($field)));
-                    }
+                if let Err(e) = unsafe { $name.create(table.$field as usize, $detour as $ty) } {
+                    remove();
+                    return Err(format!("{}: {e}", stringify!($field)));
                 }
             )*
             Ok(())
@@ -107,15 +104,7 @@ macro_rules! hooks {
 
         /// Enables the created hooks; each slot is filled first, so a call on another thread finds it.
         fn enable_hooks() -> Result<(), String> {
-            $(
-                $name
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .ok_or(concat!(stringify!($field), ": not created"))?
-                    .enable()
-                    .map_err(|e| format!("{}: {e}", stringify!($field)))?;
-            )*
+            $($name.enable().map_err(|e| format!("{}: {e}", stringify!($field)))?;)*
             Ok(())
         }
 
@@ -125,11 +114,7 @@ macro_rules! hooks {
         }
 
         pub(crate) fn remove() {
-            $(
-                if let Some(h) = $name.lock().unwrap().take() {
-                    let _ = unsafe { h.remove() };
-                }
-            )*
+            $($name.remove();)*
         }
     };
 }
@@ -270,12 +255,63 @@ static CONSTANTS_PLACED: AtomicBool = AtomicBool::new(false);
 static CAMERA_STATE: AtomicUsize = AtomicUsize::new(0);
 static CLEARS: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn original<F: Copy>(slot: &Mutex<Option<hook::Hook<F>>>) -> F {
-    slot.lock()
-        .unwrap()
-        .as_ref()
-        .expect("hooks are removed only after the plugin is off")
-        .original()
+/// A hook and the function it replaced, which the detour reads without taking the lock.
+pub(crate) struct Detour<F: Copy> {
+    hook: Mutex<Option<hook::Hook<F>>>,
+    original: AtomicUsize,
+}
+
+impl<F: Copy> Detour<F> {
+    pub(crate) const fn new() -> Self {
+        Self { hook: Mutex::new(None), original: AtomicUsize::new(0) }
+    }
+
+    /// Creates the hook without enabling it.
+    ///
+    /// # Safety
+    /// Same as [`hook::Hook::create`].
+    pub(crate) unsafe fn create(&self, target: usize, detour: F) -> Result<(), String> {
+        let hook = unsafe { hook::Hook::create(target, detour) }.map_err(|e| e.to_string())?;
+        let original = unsafe { core::mem::transmute_copy(&hook.original()) };
+        self.original.store(original, Ordering::Release);
+        *self.hook.lock().unwrap() = Some(hook);
+        Ok(())
+    }
+
+    /// Enables the created hook; one that cannot be enabled is gone.
+    pub(crate) fn enable(&self) -> Result<(), String> {
+        let mut hook = self.hook.lock().unwrap();
+        let enabled = hook.as_ref().ok_or("hook not created")?.enable();
+        if enabled.is_err() {
+            self.original.store(0, Ordering::Release);
+            hook.take();
+        }
+        enabled.map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn target(&self) -> Option<usize> {
+        self.hook.lock().unwrap().as_ref().map(hook::Hook::target)
+    }
+
+    pub(crate) fn remove(&self) {
+        self.original.store(0, Ordering::Release);
+        if let Some(hook) = self.hook.lock().unwrap().take() {
+            let _ = unsafe { hook.remove() };
+        }
+    }
+
+    /// The function the hook replaced, while there is a hook.
+    fn replaced(&self) -> Option<F> {
+        const { assert!(size_of::<F>() == size_of::<usize>()) };
+        match self.original.load(Ordering::Acquire) {
+            0 => None,
+            original => Some(unsafe { core::mem::transmute_copy(&original) }),
+        }
+    }
+}
+
+pub(crate) fn original<F: Copy>(detour: &Detour<F>) -> F {
+    detour.replaced().expect("hooks are removed only after the plugin is off")
 }
 
 pub(crate) fn device() -> Option<ID3D11Device> {
@@ -294,8 +330,17 @@ pub(crate) fn immediate() -> Option<ID3D11DeviceContext> {
 
 /// The record of depth target `target` in `g_Renderer`.
 fn target_record(target: usize) -> Option<usize> {
+    static RENDERER: AtomicUsize = AtomicUsize::new(0);
+    let renderer = match RENDERER.load(Ordering::Relaxed) {
+        0 => {
+            let found = crate::address(sre::id!(globals::g_Renderer))?;
+            RENDERER.store(found, Ordering::Relaxed);
+            found
+        }
+        found => found,
+    };
     Some(
-        crate::address(sre::id!(globals::g_Renderer))?
+        renderer
             + sre::member_offset!("Renderer.depthStencilTargets")
             + target * sre::class_size!("DepthStencilRecord", sre::DepthStencilRecord),
     )
@@ -371,11 +416,6 @@ fn install_below_wrapper(game: &ID3D11DeviceContext) -> Result<bool, String> {
     BELOW_WRAPPER.store(true, Ordering::Relaxed);
     enable_hooks()?;
     Ok(true)
-}
-
-/// Enables a hook created into `slot`.
-pub(crate) fn enable_created<F: Copy>(slot: &Mutex<Option<hook::Hook<F>>>) -> Result<(), String> {
-    slot.lock().unwrap().as_ref().ok_or("hook not created")?.enable().map_err(|e| e.to_string())
 }
 
 /// Below a wrapper, the first bind of a world depth target on an immediate context names the
@@ -528,7 +568,7 @@ fn raw<I: Interface>(last: &Mutex<Option<I>>) -> *mut c_void {
 
 fn send(
     context: *mut c_void,
-    hook: &Mutex<Option<hook::Hook<SetShaderFn>>>,
+    hook: &Detour<SetShaderFn>,
     instances: &AtomicU32,
     shader: *mut c_void,
     mirror: bool,
@@ -547,7 +587,7 @@ fn send(
 
 fn set_stage(
     context: *mut c_void,
-    hook: &Mutex<Option<hook::Hook<SetShaderFn>>>,
+    hook: &Detour<SetShaderFn>,
     stage: u8,
     shader: *mut c_void,
     instances: (*const *mut c_void, u32, &AtomicU32),
@@ -621,11 +661,7 @@ pub(crate) fn create_vertex_constants(device: &ID3D11Device) -> Result<(), Strin
 
 /// The vertex constant buffer bound at `slot`, read past the hook.
 fn vertex_constants_at(context: &ID3D11DeviceContext, slot: u32) -> Option<ID3D11Buffer> {
-    let get = GET_VERTEX_CONSTANTS
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map_or(context.vtable().VSGetConstantBuffers, hook::Hook::original);
+    let get = GET_VERTEX_CONSTANTS.replaced().unwrap_or(context.vtable().VSGetConstantBuffers);
     let mut buffer: *mut c_void = core::ptr::null_mut();
     unsafe { get(context.as_raw(), slot, 1, (&raw mut buffer).cast()) };
     (!buffer.is_null()).then(|| unsafe { ID3D11Buffer::from_raw(buffer) })

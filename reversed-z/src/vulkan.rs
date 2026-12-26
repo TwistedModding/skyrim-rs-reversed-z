@@ -30,7 +30,7 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::core::{GUID, HRESULT, Interface, PCWSTR, s, w};
 
-use crate::context::original;
+use crate::context::{Detour, original};
 
 type GpaFn = unsafe extern "system" fn(usize, *const c_char) -> Option<unsafe extern "system" fn()>;
 type CreatePipelinesFn = unsafe extern "system" fn(
@@ -108,7 +108,7 @@ const INTEROP_SURFACE: GUID = GUID::from_u128(0x5546cf8c_77e7_4341_b05d_8d4d5000
 
 /// The exported `vkGetInstanceProcAddr` and `vkGetDeviceProcAddr` of vulkan-1.dll and of
 /// Streamline's interposer, which DXVK may load in its place.
-static GPA_HOOKS: [Mutex<Option<hook::Hook<GpaFn>>>; 4] = [const { Mutex::new(None) }; 4];
+static GPA_HOOKS: [Detour<GpaFn>; 4] = [const { Detour::new() }; 4];
 static LOADER_DEVICE_GPA: AtomicUsize = AtomicUsize::new(0);
 static HANDED_DEVICE_GPA: AtomicUsize = AtomicUsize::new(0);
 static DEVICE: AtomicUsize = AtomicUsize::new(0);
@@ -347,19 +347,15 @@ pub(crate) fn install() -> Result<(), String> {
         let Some(module) = modules[i / 2] else { continue };
         let export = if i % 2 == 0 { s!("vkGetInstanceProcAddr") } else { s!("vkGetDeviceProcAddr") };
         let Some(target) = (unsafe { GetProcAddress(module, export) }) else { continue };
-        let hook = unsafe { hook::Hook::<GpaFn>::create(target as usize, detour) }
-            .map_err(|e| format!("{i}: {e}"))?;
-        let mut slot = GPA_HOOKS[i].lock().unwrap();
-        slot.insert(hook).enable().map_err(|e| format!("{i}: {e}"))?;
+        unsafe { GPA_HOOKS[i].create(target as usize, detour) }.map_err(|e| format!("{i}: {e}"))?;
+        GPA_HOOKS[i].enable().map_err(|e| format!("{i}: {e}"))?;
     }
     Ok(())
 }
 
 pub(crate) fn remove() {
     for slot in &GPA_HOOKS {
-        if let Some(hook) = slot.lock().unwrap().take() {
-            let _ = unsafe { hook.remove() };
-        }
+        slot.remove();
     }
 }
 

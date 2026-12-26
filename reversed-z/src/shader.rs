@@ -20,7 +20,7 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, Lo
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::core::{GUID, HRESULT, Interface, PCWSTR, s, w};
 
-use crate::context::{PointerMap, original};
+use crate::context::{Detour, PointerMap, original};
 
 type CreateDeviceFn = unsafe extern "system" fn(
     *mut c_void,
@@ -63,11 +63,11 @@ const NO_CONSTANTS: u32 = u32::MAX;
 const FAILED: u32 = u32::MAX - 1;
 const UNCHANGED: u32 = u32::MAX - 2;
 
-static CREATE_DEVICE: Mutex<Option<hook::Hook<CreateDeviceFn>>> = Mutex::new(None);
-static CREATE_SWAP_CHAIN: Mutex<Option<hook::Hook<CreateSwapChainFn>>> = Mutex::new(None);
-static CREATE_VERTEX: Mutex<Option<hook::Hook<CreateVertexFn>>> = Mutex::new(None);
-static CREATE_PIXEL: Mutex<Option<hook::Hook<CreateVertexFn>>> = Mutex::new(None);
-static CREATE_DOMAIN: Mutex<Option<hook::Hook<CreateVertexFn>>> = Mutex::new(None);
+static CREATE_DEVICE: Detour<CreateDeviceFn> = Detour::new();
+static CREATE_SWAP_CHAIN: Detour<CreateSwapChainFn> = Detour::new();
+static CREATE_VERTEX: Detour<CreateVertexFn> = Detour::new();
+static CREATE_PIXEL: Detour<CreateVertexFn> = Detour::new();
+static CREATE_DOMAIN: Detour<CreateVertexFn> = Detour::new();
 static CAPTURED: AtomicU64 = AtomicU64::new(0);
 static MADE: AtomicU64 = AtomicU64::new(0);
 static PRECISE: AtomicU64 = AtomicU64::new(0);
@@ -89,26 +89,16 @@ static RESOLVED: Mutex<Option<PointerMap<Resolved>>> = Mutex::new(None);
 /// Cached shaders past this many are released and looked up again.
 const RESOLVED_LIMIT: usize = 1 << 14;
 
-fn install_hook<F: Copy>(
-    slot: &Mutex<Option<hook::Hook<F>>>,
-    target: usize,
-    detour: F,
-) -> Result<(), String> {
-    let mut slot = slot.lock().unwrap();
-    if let Some(hook) = slot.as_ref() {
-        return if hook.target() == target {
+fn install_hook<F: Copy>(slot: &Detour<F>, target: usize, detour: F) -> Result<(), String> {
+    if let Some(hooked) = slot.target() {
+        return if hooked == target {
             Ok(())
         } else {
             Err("a different D3D device implementation is already hooked".into())
         };
     }
-    let hook = unsafe { hook::Hook::create(target, detour) }.map_err(|e| e.to_string())?;
-    *slot = Some(hook);
-    if let Err(e) = slot.as_ref().unwrap().enable() {
-        slot.take();
-        return Err(e.to_string());
-    }
-    Ok(())
+    unsafe { slot.create(target, detour) }?;
+    slot.enable()
 }
 
 /// DXVK's D3D11, loaded by Community Shaders.
@@ -170,20 +160,15 @@ pub(crate) fn install() -> Result<(), String> {
     let swap_chain = unsafe { GetProcAddress(module, s!("D3D11CreateDeviceAndSwapChain")) }
         .ok_or("no D3D11CreateDeviceAndSwapChain")?;
     // both are created before either is live, so a failure leaves nothing to remove under a caller
-    let device = unsafe { hook::Hook::create(device as usize, create_device as CreateDeviceFn) }
-        .map_err(|e| e.to_string())?;
-    let swap_chain =
-        match unsafe { hook::Hook::create(swap_chain as usize, create_swap_chain as CreateSwapChainFn) } {
-            Ok(hook) => hook,
-            Err(e) => {
-                let _ = unsafe { device.remove() };
-                return Err(e.to_string());
-            }
-        };
-    *CREATE_DEVICE.lock().unwrap() = Some(device);
-    *CREATE_SWAP_CHAIN.lock().unwrap() = Some(swap_chain);
-    crate::context::enable_created(&CREATE_DEVICE)?;
-    crate::context::enable_created(&CREATE_SWAP_CHAIN)
+    unsafe { CREATE_DEVICE.create(device as usize, create_device as CreateDeviceFn) }?;
+    if let Err(e) =
+        unsafe { CREATE_SWAP_CHAIN.create(swap_chain as usize, create_swap_chain as CreateSwapChainFn) }
+    {
+        CREATE_DEVICE.remove();
+        return Err(e);
+    }
+    CREATE_DEVICE.enable()?;
+    CREATE_SWAP_CHAIN.enable()
 }
 
 pub(crate) fn install_device(device: &ID3D11Device) -> Result<(), String> {
@@ -205,16 +190,11 @@ pub(crate) fn install_device(device: &ID3D11Device) -> Result<(), String> {
 }
 
 pub(crate) fn remove() {
-    macro_rules! remove { ($($slot:ident),*) => { $(
-        if let Some(hook) = $slot.lock().unwrap().take() { let _ = unsafe { hook.remove() }; }
-    )* }; }
-    remove!(
-        CREATE_SWAP_CHAIN,
-        CREATE_DEVICE,
-        CREATE_VERTEX,
-        CREATE_PIXEL,
-        CREATE_DOMAIN
-    );
+    CREATE_SWAP_CHAIN.remove();
+    CREATE_DEVICE.remove();
+    CREATE_VERTEX.remove();
+    CREATE_PIXEL.remove();
+    CREATE_DOMAIN.remove();
     RESOLVED.lock().unwrap().take();
 }
 
